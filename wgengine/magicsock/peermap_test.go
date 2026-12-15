@@ -4,7 +4,9 @@
 package magicsock
 
 import (
+	"math/rand/v2"
 	"net/netip"
+	"reflect"
 	"testing"
 
 	"tailscale.com/net/packet"
@@ -124,8 +126,14 @@ func Test_peerMap_nodesOfDisco_sharedDiscoKey(t *testing.T) {
 	}
 	ep2.updateDiscoKey(dk)
 	pm.upsertEndpoint(ep2, key.DiscoPublic{}, false)
+	if pm.nodesOfDisco[dk].many == nil {
+		t.Fatal("shared key did not promote to a set")
+	}
 
 	pm.deleteEndpoint(ep1)
+	if remaining := pm.nodesOfDisco[dk]; remaining.many != nil || !remaining.contains(nk2) || remaining.len() != 1 {
+		t.Fatal("removing shared owner did not preserve compact remaining owner")
+	}
 
 	if !pm.knownPeerDiscoKey(dk) {
 		t.Error("shared disco key should still be known after one of two peers is removed")
@@ -167,7 +175,7 @@ func TestPeerMapNodesOfDiscoMultipleKeySourcesDeleteEndpoint(t *testing.T) {
 	// Delete endpoint, nothing should be known.
 	pm.deleteEndpoint(ep)
 	for d, s := range pm.nodesOfDisco {
-		for n := range s {
+		for n := range s.all {
 			if n == nk {
 				t.Errorf("node should be unknown, found nk: %v, under dk: %v", n, d)
 			}
@@ -212,10 +220,70 @@ func TestPeerMapNodesOfDiscoMultipleKeySourcesUpsertEndpoint(t *testing.T) {
 	ep.updateTSMPDiscoKey(key.DiscoPublic{})
 	pm.upsertEndpoint(ep, dk2, true)
 	for d, s := range pm.nodesOfDisco {
-		for n := range s {
+		for n := range s.all {
 			if n == nk {
 				t.Errorf("node should be unknown, found nk: %v, under dk: %v", n, d)
 			}
+		}
+	}
+}
+
+func TestDiscoNodesAgainstSet(t *testing.T) {
+	keys := []key.NodePublic{{}, key.NewNode().Public(), key.NewNode().Public(), key.NewNode().Public()}
+	var compact discoNodes
+	ref := make(map[key.NodePublic]struct{})
+	check := func() {
+		t.Helper()
+		got := make(map[key.NodePublic]struct{})
+		for k := range compact.all {
+			got[k] = struct{}{}
+		}
+		if !reflect.DeepEqual(got, ref) || compact.len() != len(ref) {
+			t.Fatal("compact set differs from reference")
+		}
+		if (compact.many != nil) != (len(ref) > 1) {
+			t.Fatal("incorrect shared storage state")
+		}
+		for _, k := range keys {
+			_, present := ref[k]
+			if compact.contains(k) != present {
+				t.Fatal("incorrect membership")
+			}
+		}
+		visits := 0
+		for range compact.all {
+			visits++
+			break
+		}
+		wantVisits := 0
+		if len(ref) != 0 {
+			wantVisits = 1
+		}
+		if visits != wantVisits {
+			t.Fatal("iterator failed to stop")
+		}
+	}
+	add := func(k key.NodePublic) { compact.add(k); ref[k] = struct{}{}; check() }
+	remove := func(k key.NodePublic) { compact.remove(k); delete(ref, k); check() }
+	check()
+	for range 3 {
+		add(keys[0])
+		add(keys[0])
+		remove(keys[3])
+		add(keys[1])
+		add(keys[2])
+		remove(keys[1])
+		remove(keys[0])
+		remove(keys[2])
+		remove(keys[2])
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 1000 {
+		k := keys[rng.IntN(len(keys))]
+		if rng.IntN(2) == 0 {
+			add(k)
+		} else {
+			remove(k)
 		}
 	}
 }

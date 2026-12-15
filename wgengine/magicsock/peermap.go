@@ -11,6 +11,76 @@ import (
 	"tailscale.com/util/set"
 )
 
+// discoNodes stores the common single-node case inline, allocating a set only
+// when a discovery key is shared. The zero value is empty. All access uses
+// peerMap.nodesMu, including reads of the shared set. Copies must not be retained
+// outside that lock. hasOne avoids treating any node key as an empty sentinel.
+type discoNodes struct {
+	one    key.NodePublic
+	many   set.Set[key.NodePublic]
+	hasOne bool
+}
+
+func (s discoNodes) len() int {
+	if s.many != nil {
+		return len(s.many)
+	}
+	if s.hasOne {
+		return 1
+	}
+	return 0
+}
+
+func (s discoNodes) contains(k key.NodePublic) bool {
+	if s.many != nil {
+		return s.many.Contains(k)
+	}
+	return s.hasOne && s.one == k
+}
+
+func (s discoNodes) all(yield func(key.NodePublic) bool) {
+	if s.many != nil {
+		for k := range s.many {
+			if !yield(k) {
+				return
+			}
+		}
+	} else if s.hasOne {
+		yield(s.one)
+	}
+}
+
+func (s *discoNodes) add(k key.NodePublic) {
+	if s.many != nil {
+		s.many.Add(k)
+		return
+	}
+	if !s.hasOne {
+		s.one, s.hasOne = k, true
+		return
+	}
+	if s.one == k {
+		return
+	}
+	*s = discoNodes{many: set.Set[key.NodePublic]{s.one: {}, k: {}}}
+}
+
+func (s *discoNodes) remove(k key.NodePublic) {
+	if s.many == nil {
+		if s.hasOne && s.one == k {
+			*s = discoNodes{}
+		}
+		return
+	}
+	delete(s.many, k)
+	if len(s.many) == 1 {
+		for remaining := range s.many {
+			*s = discoNodes{one: remaining, hasOne: true}
+			break
+		}
+	}
+}
+
 // peerInfo is all the information magicsock tracks about a particular
 // peer.
 type peerInfo struct {
@@ -53,7 +123,7 @@ type peerMap struct {
 	nodesMu sync.RWMutex // protects nodesOfDisco
 	// nodesOfDisco contains the set of nodes that are using a
 	// DiscoKey. Usually those sets will be just one node.
-	nodesOfDisco map[key.DiscoPublic]set.Set[key.NodePublic]
+	nodesOfDisco map[key.DiscoPublic]discoNodes
 }
 
 func newPeerMap() peerMap {
@@ -62,7 +132,7 @@ func newPeerMap() peerMap {
 		byEpAddr:             map[epAddr]*peerInfo{},
 		byNodeID:             map[tailcfg.NodeID]*peerInfo{},
 		relayEpAddrByNodeKey: map[key.NodePublic]epAddr{},
-		nodesOfDisco:         map[key.DiscoPublic]set.Set[key.NodePublic]{},
+		nodesOfDisco:         map[key.DiscoPublic]discoNodes{},
 	}
 }
 
@@ -128,7 +198,7 @@ func (m *peerMap) forEachEndpointWithDiscoKey(dk key.DiscoPublic, f func(*endpoi
 	m.nodesMu.RLock()
 	defer m.nodesMu.RUnlock()
 
-	for nk := range m.nodesOfDisco[dk] {
+	for nk := range m.nodesOfDisco[dk].all {
 		pi, ok := m.byNodeKey[nk]
 		if !ok {
 			// Unexpected. Data structures would have to
@@ -192,11 +262,8 @@ func (m *peerMap) upsertEndpoint(ep *endpoint, oldDiscoKey key.DiscoPublic,
 
 	m.nodesMu.Lock()
 	discoSet := m.nodesOfDisco[epKey]
-	if discoSet == nil {
-		discoSet = set.Set[key.NodePublic]{}
-		m.nodesOfDisco[epKey] = discoSet
-	}
-	discoSet.Add(ep.publicKey)
+	discoSet.add(ep.publicKey)
+	m.nodesOfDisco[epKey] = discoSet
 	m.nodesMu.Unlock()
 }
 
@@ -269,8 +336,10 @@ func (m *peerMap) cleanFromNodesOfDisco(disco key.DiscoPublic, node key.NodePubl
 	m.nodesMu.Lock()
 	defer m.nodesMu.Unlock()
 	s := m.nodesOfDisco[disco]
-	delete(s, node)
-	if len(s) == 0 {
+	s.remove(node)
+	if s.len() == 0 {
 		delete(m.nodesOfDisco, disco)
+	} else {
+		m.nodesOfDisco[disco] = s
 	}
 }
