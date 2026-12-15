@@ -8,6 +8,7 @@ import (
 
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/util/mak"
 	"tailscale.com/util/set"
 )
 
@@ -23,10 +24,7 @@ type peerInfo struct {
 }
 
 func newPeerInfo(ep *endpoint) *peerInfo {
-	return &peerInfo{
-		ep:      ep,
-		epAddrs: set.Set[epAddr]{},
-	}
+	return &peerInfo{ep: ep}
 }
 
 // peerMap is an index of peerInfos by node (WireGuard) key, disco
@@ -223,7 +221,7 @@ func (m *peerMap) setNodeKeyForEpAddr(addr epAddr, nk key.NodePublic) {
 			}
 			m.relayEpAddrByNodeKey[nk] = addr
 		}
-		pi.epAddrs.Add(addr)
+		mak.Set(&pi.epAddrs, addr, struct{}{})
 		m.byEpAddr[addr] = pi
 	}
 }
